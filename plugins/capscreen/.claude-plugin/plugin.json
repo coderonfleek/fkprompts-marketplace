@@ -1,0 +1,8 @@
+{
+  "name": "capscreen",
+  "version": "1.0.0",
+  "description": "Your own Loom on macOS: record one window with mic, system audio and a camera bubble from the menu bar, a hotkey or Claude, then play, trim and share Google Drive links from a private local library.",
+  "author": { "name": "FK (Fikayo Adepoju)", "url": "https://x.com/fkprompts" },
+  "homepage": "https://fkprompts.gumroad.com/l/capscreen-build-guide",
+  "keywords": ["screen-recording", "loom", "macos", "screencapturekit", "video"]
+}

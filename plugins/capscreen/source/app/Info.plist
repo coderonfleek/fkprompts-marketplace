@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>CFBundleIdentifier</key><string>local.capscreen.recorder</string>
+  <key>CFBundleName</key><string>capscreen</string>
+  <key>CFBundleDisplayName</key><string>capscreen</string>
+  <key>CFBundleExecutable</key><string>capscreen-recorder</string>
+  <key>CFBundlePackageType</key><string>APPL</string>
+  <key>CFBundleShortVersionString</key><string>0.3</string>
+  <key>CFBundleVersion</key><string>3</string>
+  <key>LSMinimumSystemVersion</key><string>15.0</string>
+  <key>LSUIElement</key><true/>
+  <key>NSCameraUsageDescription</key><string>capscreen shows your camera as a bubble in your screen recordings.</string>
+  <key>NSMicrophoneUsageDescription</key><string>capscreen records your voice in your screen recordings.</string>
+</dict>
+</plist>

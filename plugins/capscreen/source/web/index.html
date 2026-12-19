@@ -1,0 +1,156 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>capscreen library</title>
+  <link rel="stylesheet" href="/static/app.css">
+  <script src="/static/app.js" defer></script>
+</head>
+<body>
+  <header class="top">
+    <div class="brand">
+      <span class="logo" aria-hidden="true">
+        <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="8"/><circle cx="12" cy="12" r="3.2" class="fill"/></svg>
+      </span>
+      <div>
+        <h1>capscreen</h1>
+        <p class="sub">Library</p>
+      </div>
+    </div>
+    <div id="live" class="live" hidden></div>
+    <div class="tools">
+      <label class="search">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="6"/><path d="M16 16l4 4"/></svg>
+        <input id="q" type="search" placeholder="Search titles and apps" autocomplete="off" aria-label="Search recordings">
+      </label>
+      <label class="select">
+        <span class="visually-hidden">Sort</span>
+        <select id="sort" aria-label="Sort recordings">
+          <option value="new">Newest first</option>
+          <option value="old">Oldest first</option>
+          <option value="long">Longest</option>
+          <option value="big">Largest</option>
+        </select>
+      </label>
+    </div>
+  </header>
+
+  <section class="stats" id="stats" aria-live="polite"></section>
+
+  <main id="list" aria-busy="true"></main>
+
+  <!-- Player -->
+  <div id="player" class="sheet" role="dialog" aria-modal="true" aria-labelledby="p-title" hidden>
+    <div class="sheet-inner">
+      <div class="sheet-bar">
+        <button class="icon-btn" id="p-prev" title="Previous (←)" aria-label="Previous recording">
+          <svg viewBox="0 0 24 24"><path d="M15 5l-7 7 7 7"/></svg></button>
+        <button class="icon-btn" id="p-next" title="Next (→)" aria-label="Next recording">
+          <svg viewBox="0 0 24 24"><path d="M9 5l7 7-7 7"/></svg></button>
+        <span class="spacer"></span>
+        <button class="icon-btn" id="p-close" title="Close (Esc)" aria-label="Close player">
+          <svg viewBox="0 0 24 24"><path d="M6 6l12 12M18 6L6 18"/></svg></button>
+      </div>
+      <div class="sheet-body">
+        <div class="stage">
+          <video id="p-video" controls playsinline preload="metadata"></video>
+          <p id="p-missing" class="missing-note" hidden>The video file was moved or deleted.</p>
+          <div id="trim" class="trim" hidden>
+            <div class="trim-head">
+              <b>Trim</b>
+              <span class="mono-note">Drag the handles, or press <kbd>I</kbd> / <kbd>O</kbd> to set start / end at the playhead.</span>
+            </div>
+            <div id="t-track" class="t-track">
+              <div class="t-cut t-cut-l" id="t-cut-l"></div>
+              <div class="t-keep" id="t-keep"></div>
+              <div class="t-cut t-cut-r" id="t-cut-r"></div>
+              <div class="t-head" id="t-head"></div>
+              <button class="t-handle" id="t-h-start" role="slider" aria-label="Trim start"></button>
+              <button class="t-handle" id="t-h-end" role="slider" aria-label="Trim end"></button>
+            </div>
+            <div class="t-row">
+              <button class="btn" id="t-set-start">Start at playhead</button>
+              <span class="t-times mono-note"><b id="t-start">0:00.0</b> → <b id="t-end">0:00.0</b> · keeps <b id="t-len">0:00.0</b></span>
+              <button class="btn" id="t-set-end">End at playhead</button>
+            </div>
+            <div class="t-row">
+              <button class="btn" id="t-preview">Preview</button>
+              <button class="btn" id="t-reset">Reset</button>
+              <span class="spacer"></span>
+              <button class="btn" id="t-cancel">Cancel</button>
+              <button class="btn" id="t-copy">Save as copy</button>
+              <button class="btn teal" id="t-save">Trim video</button>
+            </div>
+            <p id="t-status" class="t-status" hidden></p>
+          </div>
+        </div>
+        <aside class="side">
+          <form id="p-title-form" class="title-form">
+            <label for="p-title" class="label">Title</label>
+            <input id="p-title" maxlength="200" autocomplete="off">
+            <p class="hint" id="p-title-hint">Press Return to save. The file name doesn't change.</p>
+          </form>
+
+          <dl class="details" id="p-details"></dl>
+
+          <div class="label">Share</div>
+          <div class="drive-box" id="p-drive"></div>
+          <div class="share">
+            <button class="btn" id="p-copy-path">Copy file path</button>
+            <button class="btn" id="p-download">Download</button>
+          </div>
+
+          <div class="label">Manage</div>
+          <div class="manage">
+            <button class="btn butter" id="p-trim">Trim</button>
+            <button class="btn" id="p-reveal">Show in Finder</button>
+            <button class="btn" id="p-open">Open in QuickTime</button>
+            <button class="btn coral" id="p-trash">Move to Trash</button>
+          </div>
+        </aside>
+      </div>
+    </div>
+  </div>
+
+  <!-- Confirm -->
+  <div id="confirm" class="modal" role="alertdialog" aria-modal="true" aria-labelledby="c-title" hidden>
+    <div class="modal-card">
+      <h2 id="c-title">Move to Trash?</h2>
+      <p id="c-body"></p>
+      <div class="modal-actions">
+        <button class="btn" id="c-cancel">Cancel</button>
+        <button class="btn coral" id="c-ok">Move to Trash</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Google Drive setup -->
+  <div id="drive-setup" class="modal" role="dialog" aria-modal="true" aria-labelledby="d-title" hidden>
+    <div class="modal-card wide">
+      <h2 id="d-title">Connect Google Drive</h2>
+      <p>capscreen uploads with your own Google Cloud app, so only you hold the keys. It can only see files it uploads, nothing else in your Drive. One-time setup, about 5 minutes:</p>
+      <ol class="steps">
+        <li>Open <a href="https://console.cloud.google.com/projectcreate" target="_blank" rel="noopener">Google Cloud Console</a> and create a project, for example "capscreen".</li>
+        <li>Turn on the <a href="https://console.cloud.google.com/apis/library/drive.googleapis.com" target="_blank" rel="noopener">Google Drive API</a> for that project.</li>
+        <li>In <a href="https://console.cloud.google.com/auth/overview" target="_blank" rel="noopener">Google Auth Platform</a>, click Get started: app name "capscreen", your email, audience <b>External</b>.</li>
+        <li>Under <b>Audience</b>, click <b>Publish app</b>. While an app is in "Testing", Google signs it out every 7 days.</li>
+        <li>Under <b>Clients</b>, create a client of type <b>Desktop app</b>, then download its JSON file.</li>
+        <li>Choose that file here:</li>
+      </ol>
+      <label class="file-pick">
+        <input type="file" id="d-file" accept="application/json,.json">
+        <span class="btn teal">Choose client JSON file</span>
+        <span id="d-file-name" class="mono-note">No file chosen</span>
+      </label>
+      <p class="mono-note">It's stored in ~/Library/Application Support/capscreen/ (not in the project). Your sign-in goes to the macOS Keychain.</p>
+      <div class="modal-actions">
+        <button class="btn" id="d-cancel">Cancel</button>
+        <button class="btn orange" id="d-connect" disabled>Continue to Google sign-in</button>
+      </div>
+    </div>
+  </div>
+
+  <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
+</body>
+</html>

@@ -1,0 +1,450 @@
+#!/usr/bin/env bash
+# capscreen — lean screen recorder for a single macOS window (our Loom replacement).
+#
+#   capscreen windows              list recordable windows (number, id, app, title, size)
+#   capscreen start [target] [options]
+#                                  start recording a window; target = list number, window id, or app/title text
+#                                  (no target + interactive terminal → pick from a menu)
+#       --no-mic | --mic <name|id>         microphone (default: on, system default input)
+#       --system-audio | --no-system-audio sound from every app on the Mac (default: off)
+#       --cam | --cam=<name|id> | --no-cam camera bubble, bottom-left of the video (default: off)
+#       --no-preview                       don't show the floating camera preview while recording
+#   capscreen pause | resume       pause / resume the current recording (paused time is cut from the video)
+#   capscreen stop                 stop the current recording and save the file (works while paused)
+#   capscreen status               show whether a recording is running or paused
+#   capscreen mics | cams          list microphones / cameras
+#   capscreen setup                ask macOS for Screen Recording, Microphone and Camera access (run once)
+#   capscreen ui                   open the menu-bar app (hotkeys: ⌥⇧R record/stop, ⌥⇧P pause/resume)
+#   capscreen pick                 open the menu-bar app's window picker (thumbnails; click one to record)
+#   capscreen reindex              add library entries (metadata + poster) for recordings that lack one
+#   capscreen library [--no-open]  start the web library (browse, play, rename, share, delete) and open it
+#   capscreen library stop|status  stop the library server / show whether it is running
+#   capscreen drive                Google Drive status; `drive connect [client.json]` signs in (opens the browser),
+#                                  `drive logout` disconnects
+#   capscreen upload [id|file|latest]  upload a recording to Google Drive and print its share link (default: latest)
+#
+# Recordings are saved to <project>/recordings/YYYY-MM-DD/ (one folder per day). One recording at a time.
+# Env defaults: CAPSCREEN_RECORDINGS_DIR, CAPSCREEN_MIC (name/id/off), CAPSCREEN_SYSTEM_AUDIO (on/off),
+#               CAPSCREEN_CAM (on/off/name).
+
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/.." && pwd)"
+APP="$ROOT/bin/Capscreen.app"
+RECORDER="$APP/Contents/MacOS/capscreen-recorder"
+REC_DIR="${CAPSCREEN_RECORDINGS_DIR:-$ROOT/recordings}"
+STATE_DIR="$ROOT/.capscreen"
+STATE="$STATE_DIR/current"   # lines: pid, file, window, app, started_epoch, mic, system_audio, cam,
+                             #        paused_since_epoch ("" when running), paused_total_seconds, window_title
+LIB_DIR="$REC_DIR/.library"  # per-recording metadata + poster for the web library / Drive sync:
+                             #   .library/YYYY-MM-DD/<id>.json, .library/YYYY-MM-DD/<id>.jpg
+LOG_DIR="$HOME/Library/Logs/capscreen"   # no spaces allowed: `open --stdout` fails on paths with spaces
+LOG="$LOG_DIR/recorder.log"
+
+die() { echo "capscreen: $*" >&2; exit 1; }
+
+ensure_built() {
+  local stale=0 f
+  [[ -x "$RECORDER" ]] || stale=1
+  for f in "$ROOT"/src/*.swift "$ROOT/app/Info.plist"; do [[ "$f" -nt "$RECORDER" ]] && stale=1; done
+  if [[ "$stale" == 1 ]]; then
+    echo "capscreen: building recorder…" >&2
+    "$ROOT/build.sh" >&2
+  fi
+}
+
+# Launch the recorder app through LaunchServices so it owns its own permissions.
+launch_app() {   # args: [-W] recorder args…
+  local wait=()
+  if [[ "${1:-}" == "-W" ]]; then wait=(-W); shift; fi
+  mkdir -p "$STATE_DIR" "$LOG_DIR"
+  : >"$LOG"
+  open -n -g ${wait[@]+"${wait[@]}"} "$APP" --stdout "$LOG" --stderr "$LOG" --args "$@"
+}
+
+running_pid() {
+  [[ -f "$STATE" ]] || return 1
+  local pid; pid="$(sed -n 1p "$STATE")"
+  if [[ -n "$pid" ]] && kill -0 "$pid" 2>/dev/null; then echo "$pid"; return 0; fi
+  return 1
+}
+
+window_rows() { "$RECORDER" list; }
+
+cmd_windows() {
+  ensure_built
+  window_rows | awk -F'\t' '{ t=$3; if (t=="") t="(untitled)"; printf "%3d  %-8s  %-18s  %s  (%s)\n", NR, "["$1"]", substr($2,1,18), t, $4 }'
+}
+
+device_rows() { "$RECORDER" "$1"; }   # mics | cams
+
+cmd_devices() {
+  ensure_built
+  device_rows "$1" | awk -F'\t' '{ printf "%3d  %-32s  %s%s\n", NR, $2, $1, ($3=="default" ? "  (default)" : "") }'
+}
+
+resolve_device() {   # kind query → uniqueID, or dies
+  local kind="$1" q="$2" rows match count
+  rows="$(device_rows "$kind")"
+  match="$(awk -F'\t' -v id="$q" '$1==id' <<<"$rows")"
+  if [[ -z "$match" && "$q" =~ ^[0-9]+$ ]]; then match="$(sed -n "${q}p" <<<"$rows")"; fi
+  if [[ -z "$match" ]]; then
+    match="$(awk -F'\t' -v q="$(tr '[:upper:]' '[:lower:]' <<<"$q")" 'index(tolower($2), q)' <<<"$rows")"
+  fi
+  count="$(grep -c . <<<"$match" || true)"
+  [[ "$count" -eq 1 ]] || { cmd_devices "$kind" >&2; die "\"$q\" matches $count ${kind} — pick one from the list above"; }
+  cut -f1 <<<"$match"
+}
+
+slug() { echo "$1" | tr '[:upper:]' '[:lower:]' | sed -E 's/[^a-z0-9]+/-/g; s/^-+|-+$//g' | cut -c1-40; }
+
+resolve_target() {   # prints the matching tab-separated row, or dies
+  local target="$1" rows match count
+  rows="$(window_rows)"
+  [[ -n "$rows" ]] || die "no recordable windows found"
+  if [[ "$target" =~ ^[0-9]+$ ]]; then
+    match="$(awk -F'\t' -v id="$target" '$1==id' <<<"$rows")"           # exact window id
+    if [[ -z "$match" ]]; then match="$(sed -n "${target}p" <<<"$rows")"; fi  # list number
+    [[ -n "$match" ]] || die "no window with id or list number $target (see: capscreen windows)"
+    echo "$match"; return
+  fi
+  match="$(awk -F'\t' -v q="$(tr '[:upper:]' '[:lower:]' <<<"$target")" 'index(tolower($2" "$3), q)' <<<"$rows")"
+  count="$(grep -c . <<<"$match" || true)"
+  [[ "$count" -ge 1 ]] || die "no window matches \"$target\" (see: capscreen windows)"
+  if [[ "$count" -gt 1 ]]; then
+    echo "capscreen: \"$target\" matches $count windows — use the id in [brackets]:" >&2
+    awk -F'\t' '{ printf "      [%s]  %s  %s  (%s)\n", $1, $2, $3, $4 }' <<<"$match" >&2
+    exit 2
+  fi
+  echo "$match"
+}
+
+cmd_start() {
+  ensure_built
+  if pid="$(running_pid)"; then
+    die "already recording (pid $pid) → $(sed -n 2p "$STATE"). Run: capscreen stop"
+  fi
+  local target="" row mic="${CAPSCREEN_MIC:-}" sys="${CAPSCREEN_SYSTEM_AUDIO:-off}" cam="${CAPSCREEN_CAM:-off}" preview=1
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --no-mic)          mic="off" ;;
+      --mic)             [[ $# -ge 2 ]] || die "--mic needs a name or id (see: capscreen mics)"; mic="$2"; shift ;;
+      --mic=*)           mic="${1#--mic=}" ;;
+      --system-audio)    sys="on" ;;
+      --no-system-audio) sys="off" ;;
+      --cam)             cam="on" ;;
+      --cam=*)           cam="${1#--cam=}" ;;
+      --no-cam)          cam="off" ;;
+      --no-preview)      preview=0 ;;
+      -*)                die "unknown option $1" ;;
+      *)                 target="$1" ;;
+    esac
+    shift
+  done
+
+  local extra=()
+  case "$mic" in
+    off|none|no) extra+=(--no-mic) ;;
+    "")          ;;
+    *)           extra+=(--mic "$(resolve_device mics "$mic")") ;;
+  esac
+  case "$sys" in on|yes|1|true) extra+=(--system-audio) ;; esac
+  case "$cam" in
+    off|none|no|0|false|"") ;;
+    on|yes|1|true|default)  extra+=(--cam default) ;;
+    *)                      extra+=(--cam "$(resolve_device cams "$cam")") ;;
+  esac
+  [[ "$preview" == 1 ]] || extra+=(--no-preview)
+
+  if [[ -z "$target" ]]; then
+    [[ -t 0 ]] || die "usage: capscreen start <list number | window id | app/title text> [options]"
+    cmd_windows
+    read -rp "Window to record (number): " target
+    [[ -n "$target" ]] || die "cancelled"
+    row="$(sed -n "${target}p" <<<"$(window_rows)")"
+    [[ -n "$row" ]] || die "invalid choice"
+  else
+    row="$(resolve_target "$target")"
+  fi
+
+  local wid app title file
+  IFS=$'\t' read -r wid app title _ <<<"$row"
+  # One folder per day (local date the recording started): recordings/YYYY-MM-DD/YYYY-MM-DD_HH-MM-SS_<app>.mp4
+  local ts day_dir; ts="$(date +%Y-%m-%d_%H-%M-%S)"; day_dir="$REC_DIR/${ts%%_*}"
+  mkdir -p "$day_dir" "$STATE_DIR"
+  file="$day_dir/${ts}_$(slug "$app").mp4"
+
+  launch_app record "$wid" "$file" ${extra[@]+"${extra[@]}"}
+
+  local pid="" i
+  for i in $(seq 1 300); do                      # wait up to 30s (a permission prompt may be showing)
+    [[ -z "$pid" ]] && pid="$(sed -n 's/^PID=//p' "$LOG" 2>/dev/null | head -1)"
+    if grep -q '^ERROR' "$LOG" 2>/dev/null; then break; fi
+    grep -q '^STARTED' "$LOG" 2>/dev/null && grep -q '^RECORDING' "$LOG" && break
+    [[ -n "$pid" ]] && ! kill -0 "$pid" 2>/dev/null && break
+    [[ "$i" -eq 40 ]] && echo "capscreen: waiting… if macOS is asking capscreen for Screen/Microphone/Camera access, click Allow." >&2
+    sleep 0.1
+  done
+  if [[ -z "$pid" ]] || ! kill -0 "$pid" 2>/dev/null || ! grep -q '^STARTED' "$LOG" || ! grep -q '^RECORDING' "$LOG"; then
+    [[ -n "$pid" ]] && kill -INT "$pid" 2>/dev/null || true
+    rm -f "$STATE"
+    grep -v '^PID=' "$LOG" >&2 || true
+    if grep -q 'cannot read windows\|access denied' "$LOG"; then
+      echo "capscreen: grant capscreen the missing access — run: capscreen setup" >&2
+    fi
+    die "recording did not start"
+  fi
+  local mic_name sys_on cam_name
+  mic_name="$(sed -n 's/^RECORDING.* mic="\([^"]*\)".*/\1/p' "$LOG")"
+  sys_on="$(sed -n 's/^RECORDING.* system_audio=\([a-z]*\).*/\1/p' "$LOG")"
+  cam_name="$(sed -n 's/^RECORDING.* cam="\([^"]*\)".*/\1/p' "$LOG")"
+  printf '%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n' "$pid" "$file" "$wid" "$app" "$(date +%s)" "$mic_name" "$sys_on" "$cam_name" "" "0" "$title" >"$STATE"
+
+  echo "● Recording: $app — ${title:-(untitled)} [window $wid]"
+  echo "  Mic:          ${mic_name:-off}"
+  echo "  System audio: ${sys_on:-off}"
+  echo "  Camera:       ${cam_name:-off}"
+  echo "  File: $file"
+  echo "  Stop with: capscreen stop"
+}
+
+cmd_stop() {
+  local pid
+  pid="$(running_pid)" || { rm -f "$STATE"; die "no recording in progress"; }
+  local file app wtitle mic sys cam
+  file="$(sed -n 2p "$STATE")"; app="$(sed -n 4p "$STATE")"; wtitle="$(sed -n 11p "$STATE")"
+  mic="$(sed -n 6p "$STATE")"; sys="$(sed -n 7p "$STATE")"; cam="$(sed -n 8p "$STATE")"
+  kill -INT "$pid"
+  local i
+  for i in $(seq 1 600); do                      # up to 60s (audio mixing runs after capture stops)
+    kill -0 "$pid" 2>/dev/null || break
+    [[ "$i" -eq 30 ]] && echo "capscreen: finalizing…" >&2
+    sleep 0.1
+  done
+  if kill -0 "$pid" 2>/dev/null; then kill -TERM "$pid" 2>/dev/null || true; sleep 1; fi
+  rm -f "$STATE"
+  if [[ -s "$file" ]]; then
+    # Library entry first, before any output: a reader that closes the pipe early must not skip it.
+    write_library_entry "$file" "$app" "$wtitle" "$mic" "$sys" "$cam" 2>/dev/null || echo "capscreen: (library entry not written)" >&2
+    local dur
+    dur="$(ffprobe -v error -show_entries format=duration -of default=nw=1:nk=1 "$file" 2>/dev/null || true)"
+    echo "■ Saved: $file"
+    [[ -n "$dur" ]] && printf '  Length: %.1fs\n' "$dur"
+    echo "  Size: $(du -h "$file" | cut -f1 | tr -d ' ')"
+    grep '^WARN' "$LOG" >&2 || true
+  else
+    grep -v '^PID=' "$LOG" >&2 2>/dev/null || true
+    die "recording stopped but no file was written"
+  fi
+}
+
+json_iso_time() {   # id "YYYY-MM-DD_HH-MM-SS_app" → ISO 8601 with local offset
+  local id="$1" z; z="$(date +%z)"
+  echo "${id:0:10}T${id:11:2}:${id:14:2}:${id:17:2}${z:0:3}:${z:3:2}"
+}
+
+# Writes .library/<day>/<id>.json (+ .jpg poster). Keeps an existing entry's title and drive fields.
+write_library_entry() {   # file [app] [window_title] [mic] [system_audio] [camera]
+  local f="$1" app="${2:-}" wtitle="${3:-}" mic="${4:-}" sys="${5:-off}" cam="${6:-off}"
+  [[ -s "$f" ]] || return 1
+  local rel="${f#"$REC_DIR"/}" id day dir json poster
+  id="$(basename "$f" .mp4)"; day="$(dirname "$rel")"; dir="$LIB_DIR/$day"
+  mkdir -p "$dir"; json="$dir/$id.json"; poster="$dir/$id.jpg"
+  local dur wh size t title
+  dur="$(ffprobe -v error -show_entries format=duration -of default=nw=1:nk=1 "$f" 2>/dev/null || echo 0)"
+  wh="$(ffprobe -v error -select_streams v:0 -show_entries stream=width,height -of csv=p=0:s=x "$f" 2>/dev/null || echo 0x0)"
+  size="$(stat -f%z "$f")"
+  t="$(awk -v d="$dur" 'BEGIN { t = d / 3; if (t > 2) t = 2; printf "%.2f", t }')"
+  ffmpeg -v error -y -ss "$t" -i "$f" -frames:v 1 -vf "scale=640:-2" -q:v 4 "$poster" 2>/dev/null || true
+  [[ -n "$app" ]] || app="$(sed -E 's/^[0-9_-]{19}_//; s/-/ /g' <<<"$id")"
+  title="$app"; [[ -n "$wtitle" ]] && title="$app — $wtitle"
+  local keep='{}'; [[ -s "$json" ]] && keep="$(cat "$json")"
+  jq -n --argjson keep "$keep" --arg id "$id" --arg file "$rel" --arg title "$title" --arg app "$app" \
+        --arg wt "$wtitle" --arg created "$(json_iso_time "$id")" --arg dur "$dur" --arg wh "$wh" --arg size "$size" \
+        --arg mic "$mic" --arg sys "$sys" --arg cam "$cam" --arg poster "$([[ -s "$poster" ]] && echo "$id.jpg")" '
+    {
+      version: 1, id: $id, file: $file,
+      title: ($keep.title // $title), app: $app, window_title: $wt, created_at: $created,
+      duration_s: ($dur | tonumber? // null), width: ($wh | split("x")[0] | tonumber? // null),
+      height: ($wh | split("x")[1] | tonumber? // null), size_bytes: ($size | tonumber),
+      audio: { mic: (if $mic == "" or $mic == "off" then null else $mic end), system_audio: ($sys == "on") },
+      camera: (if $cam == "" or $cam == "off" then null else $cam end),
+      poster: (if $poster == "" then null else $poster end),
+      drive: ($keep.drive // null)
+    }' >"$json.tmp" && mv "$json.tmp" "$json"
+}
+
+cmd_reindex() {   # create missing library entries for recordings made before the library existed
+  local f n=0
+  while IFS= read -r f; do
+    local rel="${f#"$REC_DIR"/}"
+    [[ -s "$LIB_DIR/$(dirname "$rel")/$(basename "$f" .mp4).json" ]] && continue
+    write_library_entry "$f" && n=$((n + 1)) && echo "  + $rel"
+  done < <(find "$REC_DIR" -path "$LIB_DIR" -prune -o -name '*.mp4' ! -name '*.part.mp4' -print | sort)
+  echo "capscreen: $n library entr$([[ $n == 1 ]] && echo y || echo ies) added"
+}
+
+LIB_PORT="${CAPSCREEN_LIBRARY_PORT:-4747}"
+LIB_URL="http://127.0.0.1:$LIB_PORT/"
+LIB_PID="$STATE_DIR/library.pid"
+LIB_LOG="$LOG_DIR/library.log"
+
+library_up() { curl -fsS -m 1 "${LIB_URL}api/ping" 2>/dev/null | grep -q capscreen-library; }
+
+cmd_library() {   # [--no-open] | stop | status
+  case "${1:-}" in
+    stop)
+      if [[ -f "$LIB_PID" ]] && kill "$(cat "$LIB_PID")" 2>/dev/null; then echo "capscreen: library stopped"
+      else echo "capscreen: library is not running"; fi
+      rm -f "$LIB_PID"; return ;;
+    status)
+      if library_up; then echo "Library running: $LIB_URL"; else echo "Library not running."; fi; return ;;
+  esac
+  if ! library_up; then
+    mkdir -p "$STATE_DIR" "$LOG_DIR"
+    local py; py="$(command -v python3 || true)"; [[ -n "$py" ]] || die "python3 not found"
+    CAPSCREEN_ROOT="$ROOT" CAPSCREEN_RECORDINGS_DIR="$REC_DIR" CAPSCREEN_LIBRARY_PORT="$LIB_PORT" \
+      nohup "$py" "$ROOT/web/server.py" >>"$LIB_LOG" 2>&1 </dev/null &
+    echo $! >"$LIB_PID"
+    disown 2>/dev/null || true
+    local i; for i in $(seq 1 50); do library_up && break; sleep 0.1; done
+    library_up || die "library server didn't start (see $LIB_LOG)"
+  fi
+  echo "Library: $LIB_URL"
+  [[ "${1:-}" == "--no-open" ]] || open "$LIB_URL"
+}
+
+drive_py() { CAPSCREEN_ROOT="$ROOT" CAPSCREEN_RECORDINGS_DIR="$REC_DIR" CAPSCREEN_LIBRARY_PORT="$LIB_PORT" \
+  python3 "$ROOT/web/drive.py" "$@"; }
+
+cmd_drive() {   # [status] | connect [client.json] | logout
+  case "${1:-status}" in
+    status)
+      local st; st="$(drive_py status)"
+      if [[ "$(jq -r .connected <<<"$st")" == true ]]; then echo "Google Drive: connected as $(jq -r '.account // "?"' <<<"$st")"
+      elif [[ "$(jq -r .client <<<"$st")" == true ]]; then echo "Google Drive: not connected (run: capscreen drive connect)"
+      else echo "Google Drive: not set up. Run 'capscreen drive connect <client.json>' or use Connect in the library."; fi ;;
+    connect)
+      [[ -n "${2:-}" ]] && drive_py client "$2"
+      cmd_library --no-open >/dev/null
+      if [[ "$(drive_py status | jq -r .client)" == true ]]; then open "${LIB_URL}drive/connect"; echo "Finish signing in in the browser."
+      else open "$LIB_URL"; echo "Set up Google Drive in the library (Connect Google Drive)."; fi ;;
+    logout|disconnect) drive_py logout ;;
+    *) die "usage: capscreen drive [status | connect [client.json] | logout]" ;;
+  esac
+}
+
+cmd_upload() {   # [id | file | latest]
+  local t="${1:-latest}" id
+  if [[ "$t" == latest ]]; then
+    id="$(ls "$LIB_DIR"/*/*.json 2>/dev/null | xargs -n1 basename 2>/dev/null | sed 's/\.json$//' | sort | tail -1)"
+    [[ -n "$id" ]] || die "no recordings in the library"
+  else
+    id="$(basename "$t" .mp4)"
+  fi
+  local jf; jf="$(ls "$LIB_DIR"/*/"$id.json" 2>/dev/null | head -1)"
+  if [[ -z "$jf" ]]; then cmd_reindex >/dev/null; jf="$(ls "$LIB_DIR"/*/"$id.json" 2>/dev/null | head -1)"; fi
+  [[ -n "$jf" ]] || die "no recording with id $id"
+  local existing; existing="$(jq -r '.drive.share_link // empty' "$jf")"
+  if [[ -n "$existing" && "${2:-}" != "--again" ]]; then
+    echo "Already on Google Drive: $existing  (upload again with: capscreen upload $id --again)"; return
+  fi
+  echo "Uploading $(jq -r .title "$jf")…"
+  drive_py upload "$id"
+}
+
+cmd_ui() {   # open the menu-bar app (or bring up its popover if it is already running)
+  ensure_built
+  # -n: always a new process. If a menu-bar instance is already running, the new one just tells it to open
+  # its popover and exits (single-instance lock in MenuBar.swift).
+  open -n -g "$APP" --args ui ${1:+"$1"}
+}
+
+set_state_line() {   # n value
+  awk -v n="$1" -v v="$2" 'NR==n { print v; next } { print }' "$STATE" >"$STATE.tmp" && mv "$STATE.tmp" "$STATE"
+}
+
+recorded_seconds() {   # wall time minus paused time
+  local started paused_since total now
+  started="$(sed -n 5p "$STATE")"; paused_since="$(sed -n 9p "$STATE")"; total="$(sed -n 10p "$STATE")"
+  now="$(date +%s)"
+  local r=$(( now - started - ${total:-0} ))
+  [[ -n "$paused_since" ]] && r=$(( r - (now - paused_since) ))
+  echo "$r"
+}
+
+wait_for_log() {   # pattern count → waits until the log has more than <count> lines matching
+  local i
+  for i in $(seq 1 30); do
+    [[ "$(grep -c "$1" "$LOG" || true)" -gt "$2" ]] && return 0
+    sleep 0.1
+  done
+  return 1
+}
+
+cmd_pause() {
+  local pid
+  pid="$(running_pid)" || die "no recording in progress"
+  [[ -z "$(sed -n 9p "$STATE")" ]] || die "already paused — run: capscreen resume"
+  local n; n="$(grep -c '^PAUSED' "$LOG" || true)"
+  kill -USR1 "$pid"
+  wait_for_log '^PAUSED' "$n" || die "recorder did not confirm the pause"
+  set_state_line 9 "$(date +%s)"
+  echo "❚❚ Paused $(sed -n 4p "$STATE") at $(recorded_seconds)s recorded. Resume with: capscreen resume (or stop)"
+}
+
+cmd_resume() {
+  local pid
+  pid="$(running_pid)" || die "no recording in progress"
+  local since; since="$(sed -n 9p "$STATE")"
+  [[ -n "$since" ]] || die "not paused"
+  local n; n="$(grep -c '^RESUMED' "$LOG" || true)"
+  kill -USR2 "$pid"
+  wait_for_log '^RESUMED' "$n" || die "recorder did not confirm the resume"
+  set_state_line 10 "$(( $(sed -n 10p "$STATE") + $(date +%s) - since ))"
+  set_state_line 9 ""
+  echo "● Resumed $(sed -n 4p "$STATE") at $(recorded_seconds)s recorded."
+}
+
+cmd_status() {
+  local pid
+  if pid="$(running_pid)"; then
+    if [[ -n "$(sed -n 9p "$STATE")" ]]; then
+      echo "❚❚ Paused: $(sed -n 4p "$STATE") [window $(sed -n 3p "$STATE")] — $(recorded_seconds)s recorded so far"
+    else
+      echo "● Recording $(sed -n 4p "$STATE") [window $(sed -n 3p "$STATE")] — $(recorded_seconds)s recorded"
+    fi
+    echo "  Mic: $(sed -n 6p "$STATE") · System audio: $(sed -n 7p "$STATE") · Camera: $(sed -n 8p "$STATE")"
+    echo "  File: $(sed -n 2p "$STATE")"
+  else
+    rm -f "$STATE" 2>/dev/null || true
+    echo "Not recording."
+  fi
+}
+
+cmd_setup() {
+  ensure_built
+  if running_pid >/dev/null; then die "stop the current recording first"; fi
+  echo "capscreen: asking macOS for access — click Allow on each prompt (Screen Recording may open System Settings)…"
+  launch_app -W setup
+  cat "$LOG"
+}
+
+case "${1:-}" in
+  windows|list) cmd_windows ;;
+  start)        shift; cmd_start "$@" ;;
+  stop)         cmd_stop ;;
+  pause)        cmd_pause ;;
+  resume)       cmd_resume ;;
+  status)       cmd_status ;;
+  mics)         cmd_devices mics ;;
+  cams)         cmd_devices cams ;;
+  setup)        cmd_setup ;;
+  ui)           cmd_ui ;;
+  pick)         cmd_ui pick ;;
+  reindex)      cmd_reindex ;;
+  library|lib)  shift; cmd_library "$@" ;;
+  drive)        shift; cmd_drive "$@" ;;
+  upload)       shift; cmd_upload "$@" ;;
+  *) sed -n '2,/^$/p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 1 ;;
+esac

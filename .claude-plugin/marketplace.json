@@ -1,0 +1,18 @@
+{
+  "$schema": "https://anthropic.com/claude-code/marketplace.schema.json",
+  "name": "fkprompts",
+  "description": "FK Prompts plugin marketplace: Claude Code automations, field-tested",
+  "owner": {
+    "name": "FK (Fikayo Adepoju)",
+    "url": "https://github.com/coderonfleek"
+  },
+  "plugins": [
+    {
+      "name": "capscreen",
+      "source": "./plugins/capscreen",
+      "description": "Your own Loom on macOS: record a window with mic, system audio and a camera bubble, then play, trim and share from a private library.",
+      "version": "1.0.0",
+      "category": "productivity"
+    }
+  ]
+}
